@@ -1,0 +1,14 @@
+# Runtime state and per-project files: never commit
+.crew/
+team.md
+
+# Credentials
+*.token
+.env
+*.pem
+*.key
+id_*
+
+# Python
+__pycache__/
+*.pyc
