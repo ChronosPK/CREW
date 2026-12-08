@@ -15,6 +15,10 @@ or whenever you edit its "uses:" line, and carry on exactly where it was.
   python3 crew.py login claude NAME     add another Claude account
   python3 crew.py login codex NAME      add another ChatGPT/Codex account
   python3 crew.py local NAME URL MODEL  add a local model (vLLM/Ollama, via Codex)
+  python3 crew.py localclaude NAME URL MODEL [--token-env VAR]  add a model via Claude Code
+                                        (the token is read from $VAR, never stored)
+  python3 crew.py model NAME MODEL  change the model of an account
+  python3 crew.py clean             delete full call transcripts (.crew/calls)
   python3 crew.py check             test every account
 
 Plain Python 3.9+, no installs. Needs the official `claude` and/or `codex` CLIs.
@@ -115,6 +119,10 @@ def read_team():
                 agents.append(cur)
             elif cur is not None and re.match(r"\s*uses\s*:", line, re.I):
                 cur["uses"] = [u.strip() for u in line.split(":", 1)[1].split(",") if u.strip()]
+            elif cur is not None and re.match(r"\s*decides\s*:", line, re.I):
+                cur["decides"] = line.split(":", 1)[1].strip().lower() in ("yes", "true", "on")
+            elif cur is not None and re.match(r"\s*tools\s*:", line, re.I):
+                cur["tools"] = [t.strip() for t in line.split(":", 1)[1].split(",") if t.strip()]
             elif cur is not None and re.match(r"\s*session\s*:", line, re.I):
                 cur["fresh"] = "fresh" in line.split(":", 1)[1].lower()
             elif cur is not None:
@@ -153,11 +161,72 @@ def load_state():
     return json.loads(p.read_text()) if p.exists() else {"round": 0, "agents": {}, "cooldown": {}, "inbox_seen": 0}
 
 
+def chat_add(who, where, text):
+    """Append one message to .crew/chat.md: time, who, where (account and model), and what was said."""
+    if not DOT.exists():
+        return
+    with open(str(DOT / "chat.md"), "a") as f:
+        f.write("**%s** · %s · %s\n\n%s\n\n---\n\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), who, where, text.strip()))
+
+
 def save_state(st):
     tmp = DOT / "state.json.tmp"
     tmp.write_text(json.dumps(st, indent=2))
     tmp.replace(DOT / "state.json")
 
+
+# ----------------------------------------------------------------------------
+# Secret guard: the agents read and send the project folder to AI services,
+# so credentials in it must be removed before a round starts.
+# ----------------------------------------------------------------------------
+
+SECRET_PATTERNS = [
+    ("private key", re.compile(r"-----BEGIN (RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----")),
+    ("AWS access key", re.compile(r"\b(AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("GitHub token", re.compile(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{60,}\b")),
+    ("Anthropic/OpenAI key", re.compile(r"\bsk-(ant-|proj-)?[A-Za-z0-9_-]{20,}\b")),
+    ("Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("Tailscale key", re.compile(r"\btskey-[A-Za-z0-9-]{10,}\b")),
+    ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("credential assignment", re.compile(
+        r"(?i)\b(api[_-]?key|secret|token|passwd|password|auth[_-]?token)\b\s*[:=]\s*[\"']?[A-Za-z0-9/+_=.-]{16,}")),
+]
+SCAN_SKIP_DIRS = {".git", ".crew", "node_modules", "__pycache__", ".venv", "venv"}
+SCAN_MAX_BYTES = 2_000_000
+
+
+def scan_workspace():
+    """Return (path, line_no, label) for every credential-looking string in the project folder.
+    The matched text itself is never printed."""
+    found = []
+    for root, dirs, files in os.walk(str(W)):
+        dirs[:] = [d for d in dirs if d not in SCAN_SKIP_DIRS]
+        for name in files:
+            p = Path(root) / name
+            try:
+                if p.is_symlink() or p.stat().st_size > SCAN_MAX_BYTES:
+                    continue
+                data = p.read_bytes()
+            except OSError:
+                continue
+            if b"\0" in data[:4096]:          # binary file
+                continue
+            for n, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+                for label, rx in SECRET_PATTERNS:
+                    if rx.search(line):
+                        found.append((str(p.relative_to(W)), n, label))
+                        break
+    return found
+
+
+def guard_secrets():
+    found = scan_workspace()
+    if found:
+        for path, n, label in found[:20]:
+            say("!! possible %s in %s line %d" % (label, path, n))
+        sys.exit("Refusing to run: remove the credentials above from the project folder "
+                 "(or move them out), then run again. Nothing was sent to any AI.")
 
 # ----------------------------------------------------------------------------
 # Running one AI call
@@ -220,10 +289,13 @@ class Unavailable(Exception):
 COMPAT = {}   # cli -> True after it rejected an optional flag
 
 
-def call_ai(acct_name, acct, prompt, timeout, settings=None, resume_id=None):
+def call_ai(acct_name, acct, prompt, timeout, settings=None, resume_id=None, tools=None):
     """Run one turn. Returns (answer, session_id). Raises Unavailable if this
     account can't be used right now, RuntimeError on other failures."""
     settings = settings or {}
+    # Web access (search, fetch, network from commands) is off unless the team enables it: a prompt
+    # injected through any file could otherwise make an agent send folder contents to a third party.
+    web_on = settings.get("web", "no").strip().lower() in ("yes", "true", "on")
     cli = acct.get("cli", "claude")
     env = dict(os.environ)
     env.pop("ANTHROPIC_API_KEY", None)   # never silently bill an API key instead of the subscription
@@ -236,8 +308,20 @@ def call_ai(acct_name, acct, prompt, timeout, settings=None, resume_id=None):
         if cli == "claude":
             if acct.get("dir"):
                 env["CLAUDE_CONFIG_DIR"] = acct["dir"]
+            # A subscription account must never inherit a proxy/local endpoint from the shell.
+            env.pop("ANTHROPIC_BASE_URL", None)
+            env.pop("ANTHROPIC_AUTH_TOKEN", None)
+            env.update(acct.get("env", {}))            # per-account settings, e.g. a local model endpoint
+            if acct.get("token_env"):
+                token = os.environ.get(acct["token_env"], "")
+                if not token:
+                    raise RuntimeError("account needs $%s to be set in the environment" % acct["token_env"])
+                env["ANTHROPIC_AUTH_TOKEN"] = token
+            # Fewer tools = fewer tool definitions sent on every request. Web tools need web: yes.
+            allowed = tools or ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "Agent", "Task"]
+            allowed = [t for t in allowed if web_on or t not in ("WebSearch", "WebFetch")]
             cmd = ["claude", "-p", "--output-format", "json", "--permission-mode", "acceptEdits",
-                   "--allowedTools", "Bash,Read,Edit,Write,Glob,Grep,WebSearch,WebFetch,Agent,Task",
+                   "--allowedTools", ",".join(allowed),
                    "--disallowedTools", "Bash(git push *),Bash(sudo *)"]
             if full and effort:
                 cmd += ["--effort", effort]
@@ -252,7 +336,8 @@ def call_ai(acct_name, acct, prompt, timeout, settings=None, resume_id=None):
         if settings.get("codex_sandbox", "").lower() == "full":
             cmd += ["--sandbox", "danger-full-access"]     # e.g. CUDA needs /dev/nvidia*
         else:
-            cmd += ["--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true"]
+            cmd += ["--sandbox", "workspace-write", "-c",
+                    "sandbox_workspace_write.network_access=%s" % ("true" if web_on else "false")]
         if full:
             cmd += ["-c", "features.multi_agent=true"]
             if effort:
@@ -318,7 +403,7 @@ YOUR PERSONALITY:
 
 THE USER'S GOAL:
 {goal}
-{user_msgs}
+
 WHERE THE PROJECT STANDS (shared progress summary, kept across runs):
 {progress}
 
@@ -327,12 +412,13 @@ TEAM BOARD (what teammates reported, latest last):
 
 YOUR PRIVATE NOTES FROM YOUR EARLIER TURNS:
 {memory}
-
+{user_msgs}
 Now do your part, in your own style, working in the current folder (read, run and
 change files as needed). Build on and challenge your teammates' work instead of
 repeating it. Never push to git remotes or touch anything outside this folder.
 
-End your reply with exactly these four sections:
+End your reply with exactly these four sections. Keep each one short: BOARD under 150
+words, NOTES under 300 words, PROGRESS under 400 words.
 === BOARD ===
 What the team should know from this turn: what you did, found, or disagree with.
 === NOTES ===
@@ -350,15 +436,20 @@ done (if you believe the goal is fully achieved) or continue
 RESUME_TURN = """\
 Your turn again, "{name}". Stay in your personality:
 {personality}
-{user_msgs}
+
 WHERE THE PROJECT STANDS NOW:
 {progress}
 
 NEW ON THE TEAM BOARD SINCE YOUR LAST TURN:
 {new_board}
+{user_msgs}
+If nothing new needs your work (nothing changed that concerns you, and you have no new
+finding), do not re-check everything. Answer at once: BOARD with one line saying so, and
+STATUS done. You may leave out NOTES and PROGRESS in that case.
 
-Continue your work in the current folder from where you left off, reacting to
-what changed. Same rules as before. End with the same four sections:
+Otherwise continue your work in the current folder from where you left off, reacting to
+what changed. Same rules as before, and the same length limits: BOARD under 150 words,
+NOTES under 300 words, PROGRESS under 400 words. End with the same four sections:
 === BOARD ===
 === NOTES ===
 (complete updated notes: they are your memory if you are moved to another AI)
@@ -390,8 +481,9 @@ def turn(agent, goal, st, settings, accounts, user_msgs, lock):
     prog_file = DOT / "progress.md"
     with lock:
         progress = prog_file.read_text() if prog_file.exists() else "(nothing yet: this is the start)"
+    cap = int(float(settings.get("context_chars", 12000)))   # size of each shared block per turn (tokens ~ chars / 4)
     fresh_prompt = TURN.format(name=agent["name"], personality=agent["personality"], goal=goal, user_msgs=msgs,
-                               progress=progress[-15000:], board=board_text[-40000:], memory=memory[-20000:])
+                               progress=progress[-cap:], board=board_text[-cap:], memory=memory[-cap:])
     sess = st["agents"].get(key, {}).get("session") or {}
     timeout = int(float(settings.get("turn_minutes", 60)) * 60)
     broken = set()   # accounts that errored (not just ran out) during this turn
@@ -422,14 +514,18 @@ def turn(agent, goal, st, settings, accounts, user_msgs, lock):
         if not agent.get("fresh") and sess.get("account") == acct and sess.get("id"):
             resume = sess["id"]
             prompt = RESUME_TURN.format(name=agent["name"], personality=agent["personality"], user_msgs=msgs,
-                                        progress=progress[-15000:],
-                                        new_board=board_text[sess.get("board_len", 0):][-40000:] or "(nothing new)")
+                                        progress=progress[-cap:],
+                                        new_board=board_text[sess.get("board_len", 0):][-cap:] or "(nothing new)")
         else:
             prompt = fresh_prompt
+        found = scan_workspace()                    # nothing is sent to an AI while a credential is in the folder
+        if found:
+            raise RuntimeError("possible %s in %s (line %d); turn not sent" % (found[0][2], found[0][0], found[0][1]))
         say("-> %s on %s%s" % (agent["name"], acct, " (continuing its session)" if resume else ""))
         t0 = time.time()
         try:
-            text, sid = call_ai(acct, accounts[acct], prompt, timeout, settings, resume)
+            text, sid = call_ai(acct, accounts[acct], prompt, timeout, settings, resume,
+                                tools=agent.get("tools"))
         except Unavailable as e:
             with lock:
                 st["cooldown"][acct] = time.time() + e.seconds
@@ -461,6 +557,9 @@ def turn(agent, goal, st, settings, accounts, user_msgs, lock):
                 shutil.copy2(str(prog_file), str(hist / ("%s-r%03d-%s.md" % (time.strftime("%Y%m%d-%H%M%S"), st["round"], key))))
             with open(str(DOT / "board.md"), "a") as f:
                 f.write("\n## Round %d - %s (on %s)\n%s\n" % (st["round"], agent["name"], acct, board))
+            model = accounts[acct].get("model") or "default model"
+            chat_add("%s · round %d" % (agent["name"], st["round"]),
+                     "%s, %s" % (acct, model), board)
             blen = (DOT / "board.md").stat().st_size
             st["agents"][key] = {"account": acct, "done": done, "last": board[:300], "at": time.strftime("%H:%M"),
                                  "session": {"account": acct, "id": sid, "board_len": blen} if sid else {}}
@@ -473,6 +572,11 @@ def turn(agent, goal, st, settings, accounts, user_msgs, lock):
 def snapshot(msg):
     """If the folder is a git repo, commit after each turn so you can see or undo any step."""
     if not (W / ".git").exists():
+        return
+    found = scan_workspace()
+    if found:
+        # Never commit a credential the agent just wrote; the folder keeps the file for you to remove.
+        say("!! not committed: possible %s in %s line %d" % (found[0][2], found[0][0], found[0][1]))
         return
     git = ["git", "-c", "user.name=crew", "-c", "user.email=crew@localhost", "-c", "commit.gpgsign=false"]
     subprocess.run(git + ["add", "-A"], cwd=str(W), capture_output=True)
@@ -492,6 +596,7 @@ def cmd_init():
 
 def cmd_run():
     goal, agents, settings = read_team()
+    guard_secrets()
     DOT.mkdir(exist_ok=True)
     (DOT / "notes").mkdir(exist_ok=True)
     ex = W / ".git" / "info" / "exclude"
@@ -534,6 +639,7 @@ def cmd_run():
     try:
         for _ in range(rounds):
             goal, agents, settings = read_team()            # edits to team.md apply every round
+            guard_secrets()                                  # re-checked every round: agents may write files
             accounts = load_accounts()
             st["round"] += 1
             inbox = (DOT / "inbox.txt").read_text().splitlines() if (DOT / "inbox.txt").exists() else []
@@ -542,6 +648,7 @@ def cmd_run():
             if new_msgs:
                 with open(str(DOT / "board.md"), "a") as f:
                     f.write("\n## Round %d - message from the user\n%s\n" % (st["round"], "\n".join(new_msgs)))
+                chat_add("You · round %d" % st["round"], "message", "\n".join(new_msgs))
             user_msgs = "\n".join("- " + m for m in new_msgs)
             save_state(st)
             say("== round %d" % st["round"])
@@ -566,8 +673,11 @@ def cmd_run():
                     break
             else:
                 failed_rounds = 0
-            if results and all(v is True for v in results.values()):
-                say("== every agent says the goal is done. Results: the folder; story: .crew/board.md")
+            # Stop when the deciding agents (decides: yes) say done; with no decides line, when all agents do.
+            deciders = [a["key"] for a in agents if a.get("decides")] or [a["key"] for a in agents]
+            if results and all(results.get(k) is True for k in deciders):
+                say("== the goal is done (signed off by %s). Results: the folder; story: .crew/board.md"
+                    % ", ".join(a["name"] for a in agents if a["key"] in deciders))
                 break
         else:
             say("== %d rounds finished. Run again to continue (or raise 'rounds' in team.md)." % rounds)
@@ -647,6 +757,45 @@ def cmd_local(name, url, model):
     print("Saved local model '%s'. Add it to an agent's 'uses:' line in team.md." % name)
 
 
+def cmd_localclaude(name, url, model, token_env=None):
+    """Add a local model that Claude Code talks to (Anthropic-compatible endpoint, e.g. a shared relay).
+    The token is never stored: it is read from the environment variable named by token_env at run time."""
+    d = HOME / "accounts" / name
+    d.mkdir(parents=True, exist_ok=True)
+    acct = {"cli": "claude", "dir": str(d), "model": model,
+            "env": {"ANTHROPIC_BASE_URL": url.rstrip("/"), "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}}
+    if token_env:
+        acct["token_env"] = token_env
+    save_accounts({name: acct})
+    msg = "Saved Claude-local model '%s'." % name
+    if token_env:
+        msg += " Export %s in your shell before running crew." % token_env
+    print(msg + " Add it to an agent's 'uses:' line in team.md.")
+
+
+def cmd_model(name, model):
+    """Change the model of an existing account (for example when a model runs out of quota)."""
+    acc = load_accounts()
+    if name not in acc:
+        sys.exit("No account named '%s'. See accounts with: python3 crew.py check" % name)
+    save_accounts({name: dict(acc[name], model=model)})
+    print("Account '%s' now uses model %s. Takes effect from the next turn." % (name, model))
+
+
+def cmd_clean():
+    """Delete the full call transcripts (they contain prompts and file contents). Board and notes stay."""
+    if not DOT.exists():
+        sys.exit("Nothing to clean here.")
+    removed = 0
+    for p in list((DOT / "calls").glob("*")) if (DOT / "calls").exists() else []:
+        p.unlink()
+        removed += 1
+    for p in DOT.glob("last-*.txt"):
+        p.unlink()
+        removed += 1
+    print("Removed %d transcript file(s) from .crew/calls and .crew/last-*.txt." % removed)
+
+
 def cmd_check():
     global W, DOT
     W = HOME / "check"
@@ -686,6 +835,12 @@ def main():
         cmd_login(a[1], a[2])
     elif a[0] == "local" and len(a) == 4:
         cmd_local(a[1], a[2], a[3])
+    elif a[0] == "localclaude" and len(a) in (4, 6) and (len(a) == 4 or a[4] == "--token-env"):
+        cmd_localclaude(a[1], a[2], a[3], a[5] if len(a) == 6 else None)
+    elif a[0] == "model" and len(a) == 3:
+        cmd_model(a[1], a[2])
+    elif a[0] == "clean" and len(a) == 1:
+        cmd_clean()
     elif a[0] == "check":
         cmd_check()
     else:
