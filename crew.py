@@ -70,7 +70,7 @@ them, and compare them honestly against the current approach.
 # Settings
 rounds: 10
 parallel: no
-turn_minutes: 60
+turn_minutes: 20
 effort: default
 codex_sandbox: normal
 
@@ -232,19 +232,42 @@ def guard_secrets():
 # Running one AI call
 # ----------------------------------------------------------------------------
 
-def run_proc(cmd, text_in, env, timeout):
+def run_proc(cmd, text_in, env, timeout, on_line=None):
+    """Run one command. stdout is read line by line; on_line(line) is called for each line as it arrives."""
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True, cwd=str(W), env=env, start_new_session=True)
     PROCS.add(p.pid)
+    out_lines, err_lines = [], []
+
+    def read_out():
+        for line in p.stdout:
+            out_lines.append(line)
+            if on_line:
+                on_line(line)
+
+    def read_err():
+        err_lines.extend(p.stderr)
+
+    readers = [threading.Thread(target=read_out, daemon=True), threading.Thread(target=read_err, daemon=True)]
+    for r in readers:
+        r.start()
     try:
-        out, err = p.communicate(text_in, timeout=timeout)
-        return p.returncode, out, err, False
+        p.stdin.write(text_in)
+        p.stdin.close()
+        p.wait(timeout=timeout)
+        timed_out = False
     except subprocess.TimeoutExpired:
         kill_group(p.pid)
-        out, err = p.communicate()
-        return -9, out or "", err or "", True
+        p.wait()
+        timed_out = True
+    except BrokenPipeError:            # the command exited before reading its input
+        p.wait()
+        timed_out = False
     finally:
         PROCS.discard(p.pid)
+    for r in readers:
+        r.join(timeout=30)
+    return (-9 if timed_out else p.returncode), "".join(out_lines), "".join(err_lines), timed_out
 
 
 def kill_group(pid):
@@ -289,7 +312,30 @@ class Unavailable(Exception):
 COMPAT = {}   # cli -> True after it rejected an optional flag
 
 
-def call_ai(acct_name, acct, prompt, timeout, settings=None, resume_id=None, tools=None):
+def live_writer(label, acct_name):
+    """Return a callback that writes each message and tool call of a Claude stream to .crew/live.txt."""
+    def write(line):
+        try:
+            o = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(o, dict) or o.get("type") != "assistant":
+            return
+        for block in (o.get("message") or {}).get("content") or []:
+            if block.get("type") == "text" and block.get("text", "").strip():
+                entry = block["text"].strip()[:400]
+            elif block.get("type") == "tool_use":
+                inp = json.dumps(block.get("input", {}), ensure_ascii=False)
+                entry = "[tool %s] %s" % (block.get("name", "?"), inp[:200])
+            else:
+                continue
+            if DOT.exists():
+                with open(str(DOT / "live.txt"), "a") as f:
+                    f.write("%s %s (%s): %s\n" % (time.strftime("%H:%M:%S"), label, acct_name, entry))
+    return write
+
+
+def call_ai(acct_name, acct, prompt, timeout, settings=None, resume_id=None, tools=None, label=None):
     """Run one turn. Returns (answer, session_id). Raises Unavailable if this
     account can't be used right now, RuntimeError on other failures."""
     settings = settings or {}
@@ -320,7 +366,7 @@ def call_ai(acct_name, acct, prompt, timeout, settings=None, resume_id=None, too
             # Fewer tools = fewer tool definitions sent on every request. Web tools need web: yes.
             allowed = tools or ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "Agent", "Task"]
             allowed = [t for t in allowed if web_on or t not in ("WebSearch", "WebFetch")]
-            cmd = ["claude", "-p", "--output-format", "json", "--permission-mode", "acceptEdits",
+            cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
                    "--allowedTools", ",".join(allowed),
                    "--disallowedTools", "Bash(git push *),Bash(sudo *)"]
             if full and effort:
@@ -346,21 +392,30 @@ def call_ai(acct_name, acct, prompt, timeout, settings=None, resume_id=None, too
         return cmd + (["resume", resume_id, "-"] if resume_id else ["-"])
 
     full = not COMPAT.get(cli)
-    rc, out, err, timed_out = run_proc(build(full), prompt, env, timeout)
+    on_line = live_writer(label or acct_name, acct_name) if cli == "claude" else None
+    rc, out, err, timed_out = run_proc(build(full), prompt, env, timeout, on_line)
     if full and rc != 0 and FLAG_RE.search(err + out[-2000:]):
         COMPAT[cli] = True
-        rc, out, err, timed_out = run_proc(build(False), prompt, env, timeout)
+        rc, out, err, timed_out = run_proc(build(False), prompt, env, timeout, on_line)
     (DOT / "calls").mkdir(exist_ok=True)
     with open(str(DOT / "calls" / ("%s-%s.txt" % (time.strftime("%m%d-%H%M%S"), acct_name))), "w") as f:
         f.write("PROMPT:\n%s\n\nOUTPUT:\n%s\n\nSTDERR:\n%s\n" % (prompt, out, err))
     sid = None
     if cli == "claude":
-        try:
-            j = json.loads(out)
-            text, failed = j.get("result") or "", bool(j.get("is_error")) or rc != 0
-            sid = j.get("session_id")
-        except ValueError:
+        # stream-json: one JSON object per line; the final line has type "result".
+        final = None
+        for line in out.splitlines():
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(o, dict) and o.get("type") == "result":
+                final = o
+        if final is None:
             text, failed = "", True
+        else:
+            text, failed = final.get("result") or "", bool(final.get("is_error")) or rc != 0
+            sid = final.get("session_id")
     else:
         text = last.read_text() if last.exists() else ""
         failed = rc != 0 or '"turn.failed"' in out or not text.strip()
@@ -485,7 +540,7 @@ def turn(agent, goal, st, settings, accounts, user_msgs, lock):
     fresh_prompt = TURN.format(name=agent["name"], personality=agent["personality"], goal=goal, user_msgs=msgs,
                                progress=progress[-cap:], board=board_text[-cap:], memory=memory[-cap:])
     sess = st["agents"].get(key, {}).get("session") or {}
-    timeout = int(float(settings.get("turn_minutes", 60)) * 60)
+    timeout = int(float(settings.get("turn_minutes", 20)) * 60)
     broken = set()   # accounts that errored (not just ran out) during this turn
     while True:
         now = time.time()
@@ -525,7 +580,7 @@ def turn(agent, goal, st, settings, accounts, user_msgs, lock):
         t0 = time.time()
         try:
             text, sid = call_ai(acct, accounts[acct], prompt, timeout, settings, resume,
-                                tools=agent.get("tools"))
+                                tools=agent.get("tools"), label=agent["name"])
         except Unavailable as e:
             with lock:
                 st["cooldown"][acct] = time.time() + e.seconds
@@ -560,7 +615,7 @@ def turn(agent, goal, st, settings, accounts, user_msgs, lock):
             model = accounts[acct].get("model") or "default model"
             chat_add("%s · round %d" % (agent["name"], st["round"]),
                      "%s, %s" % (acct, model), board)
-            blen = (DOT / "board.md").stat().st_size
+            blen = len((DOT / "board.md").read_text())   # characters: board_len slices a str, not bytes
             st["agents"][key] = {"account": acct, "done": done, "last": board[:300], "at": time.strftime("%H:%M"),
                                  "session": {"account": acct, "id": sid, "board_len": blen} if sid else {}}
             save_state(st)
