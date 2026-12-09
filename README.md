@@ -133,7 +133,7 @@ Everything is in the project folder, under `.crew/`:
 
 | File | Contents |
 |---|---|
-| `live.txt` | What the Claude agents are doing right now: each message and tool call, as it happens. Watch it with `tail -f .crew/live.txt`. |
+| `live.txt` | What the agents are doing right now, for Claude and Codex accounts: each message and command, as it happens. Watch it with `tail -f .crew/live.txt`. |
 | `chat.md` | The conversation as a chat log: time, agent, account and model, and what was said. Includes your `say` messages. |
 | `board.md` | The same summaries as `chat.md`, grouped by round. Used by the agents. |
 | `progress.md` | The current project summary: done, in progress, open problems, decisions. |
@@ -173,3 +173,15 @@ Keep `.crew/` and `team.md` out of git. The included `.gitignore` already does t
 | `model NAME MODEL` | Change an account's model. |
 | `check` | Test every account. |
 | `clean` | Delete full call transcripts. |
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+The tests use the standard library only and never call an AI.
+
+## License
+
+Apache License 2.0. See `LICENSE`.
