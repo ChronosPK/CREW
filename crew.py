@@ -317,26 +317,42 @@ class Unavailable(Exception):
 COMPAT = {}   # cli -> True after it rejected an optional flag
 
 
-def live_writer(label, acct_name):
-    """Return a callback that writes each message and tool call of a Claude stream to .crew/live.txt."""
-    def write(line):
-        try:
-            o = json.loads(line)
-        except ValueError:
-            return
-        if not isinstance(o, dict) or o.get("type") != "assistant":
+def live_entries(line, cli):
+    """Yield (kind, text) for one line of a Claude or Codex JSON stream. Other lines give nothing."""
+    try:
+        o = json.loads(line)
+    except ValueError:
+        return
+    if not isinstance(o, dict):
+        return
+    if cli == "claude":
+        if o.get("type") != "assistant":
             return
         for block in (o.get("message") or {}).get("content") or []:
             if block.get("type") == "text" and block.get("text", "").strip():
-                entry = block["text"].strip()[:400]
+                yield "says", block["text"].strip()
             elif block.get("type") == "tool_use":
                 inp = json.dumps(block.get("input", {}), ensure_ascii=False)
-                entry = "[tool %s] %s" % (block.get("name", "?"), inp[:200])
-            else:
-                continue
+                yield "tool", "%s %s" % (block.get("name", "?"), inp)
+        return
+    # Codex: item.started / item.completed events
+    item = o.get("item") or {}
+    if o.get("type") == "item.started" and item.get("type") == "command_execution":
+        yield "tool", "shell %s" % item.get("command", "")
+    elif o.get("type") == "item.completed" and item.get("type") == "agent_message" and item.get("text", "").strip():
+        yield "says", item["text"].strip()
+    elif o.get("type") == "item.completed" and item.get("type") == "error":
+        yield "error", item.get("message", "")
+
+
+def live_writer(label, acct_name, cli="claude"):
+    """Return a callback that appends each message and tool call of a turn to .crew/live.txt."""
+    def write(line):
+        for kind, text in live_entries(line, cli):
             if DOT.exists():
                 with open(str(DOT / "live.txt"), "a") as f:
-                    f.write("%s %s (%s): %s\n" % (time.strftime("%H:%M:%S"), label, acct_name, entry))
+                    f.write("%s %s (%s) [%s]: %s\n" % (time.strftime("%H:%M:%S"), label, acct_name, kind,
+                                                      text[:400]))
     return write
 
 
@@ -397,7 +413,7 @@ def call_ai(acct_name, acct, prompt, timeout, settings=None, resume_id=None, too
         return cmd + (["resume", resume_id, "-"] if resume_id else ["-"])
 
     full = not COMPAT.get(cli)
-    on_line = live_writer(label or acct_name, acct_name) if cli == "claude" else None
+    on_line = live_writer(label or acct_name, acct_name, cli)
     rc, out, err, timed_out = run_proc(build(full), prompt, env, timeout, on_line)
     if full and rc != 0 and FLAG_RE.search(err + out[-2000:]):
         COMPAT[cli] = True

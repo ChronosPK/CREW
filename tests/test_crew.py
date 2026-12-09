@@ -335,8 +335,9 @@ class StreamingTest(CrewCase):
         write("not json")                                          # ignored
         lines = (self.dir / ".crew" / "live.txt").read_text().splitlines()
         self.assertEqual(len(lines), 2)
-        self.assertIn("Worker (qwen-claude): Reading the file.", lines[0])
-        self.assertIn("[tool Read]", lines[1])
+        self.assertEqual(lines[0].split(" ", 1)[1], "Worker (qwen-claude) [says]: Reading the file.")
+        self.assertIn("[tool]", lines[1])
+        self.assertIn("Read", lines[1])
 
     def test_call_ai_reads_result_line_from_stream(self):
         stream = "\n".join([
@@ -353,7 +354,7 @@ class StreamingTest(CrewCase):
             text, sid = crew.call_ai("acc", {"cli": "claude"}, "p", 60, {}, None, label="Thinker")
         self.assertEqual(text, "FINAL")
         self.assertEqual(sid, "s-1")
-        self.assertIn("Thinker (acc): working", (self.dir / ".crew" / "live.txt").read_text())
+        self.assertIn("Thinker (acc) [says]: working", (self.dir / ".crew" / "live.txt").read_text())
 
     def test_call_ai_without_result_line_fails(self):
         def fake(cmd, text_in, env, timeout, on_line=None):
@@ -361,3 +362,32 @@ class StreamingTest(CrewCase):
         with unittest.mock.patch.object(crew, "run_proc", fake):
             with self.assertRaises(RuntimeError):
                 crew.call_ai("acc", {"cli": "claude"}, "p", 60, {}, None)
+
+
+class CodexStreamTest(CrewCase):
+    """Codex's JSON events go to the same live log as Claude's."""
+
+    def test_live_entries_for_codex_events(self):
+        cmd = json.dumps({"type": "item.started", "item": {"type": "command_execution", "command": "ls -la"}})
+        msg = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Listed files."}})
+        reasoning = json.dumps({"type": "item.completed", "item": {"type": "reasoning", "text": "thinking"}})
+        self.assertEqual(list(crew.live_entries(cmd, "codex")), [("tool", "shell ls -la")])
+        self.assertEqual(list(crew.live_entries(msg, "codex")), [("says", "Listed files.")])
+        self.assertEqual(list(crew.live_entries(reasoning, "codex")), [])
+
+    def test_codex_turn_writes_live_log(self):
+        lines = [
+            json.dumps({"type": "item.started", "item": {"type": "command_execution", "command": "pwd"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Done."}}),
+        ]
+        def fake(cmd, text_in, env, timeout, on_line=None):
+            for line in lines:
+                on_line(line + "\n")
+            (self.dir / ".crew" / "last-acc.txt").write_text("Done.")
+            return 0, "\n".join(lines) + "\n", "", False
+        with unittest.mock.patch.object(crew, "run_proc", fake):
+            text, _ = crew.call_ai("acc", {"cli": "codex"}, "p", 60, {}, None, label="Worker")
+        self.assertEqual(text, "Done.")
+        log = (self.dir / ".crew" / "live.txt").read_text()
+        self.assertIn("Worker (acc) [tool]: shell pwd", log)
+        self.assertIn("Worker (acc) [says]: Done.", log)
