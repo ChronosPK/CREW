@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -304,3 +305,59 @@ class CmdModelTest(CrewCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class StreamingTest(CrewCase):
+    """Claude output is streamed line by line: the live log and the final result line."""
+
+    def test_run_proc_streams_lines_to_callback(self):
+        seen = []
+        cmd = [sys.executable, "-c",
+               "import sys\nfor i in range(3):\n print('line', i, flush=True)\nprint('err', file=sys.stderr)"]
+        rc, out, err, timed_out = crew.run_proc(cmd, "", dict(__import__("os").environ), 30, seen.append)
+        self.assertEqual(rc, 0)
+        self.assertFalse(timed_out)
+        self.assertEqual(seen, ["line 0\n", "line 1\n", "line 2\n"])
+        self.assertEqual(out, "line 0\nline 1\nline 2\n")
+        self.assertIn("err", err)
+
+    def test_run_proc_timeout_kills_and_reports(self):
+        cmd = [sys.executable, "-c", "import time\ntime.sleep(30)"]
+        rc, out, err, timed_out = crew.run_proc(cmd, "", dict(__import__("os").environ), 1)
+        self.assertTrue(timed_out)
+        self.assertEqual(rc, -9)
+
+    def test_live_writer_records_text_and_tool_calls(self):
+        write = crew.live_writer("Worker", "qwen-claude")
+        write(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "Reading the file."},
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "crew.py"}}]}}))
+        write(json.dumps({"type": "system", "subtype": "init"}))   # ignored
+        write("not json")                                          # ignored
+        lines = (self.dir / ".crew" / "live.txt").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("Worker (qwen-claude): Reading the file.", lines[0])
+        self.assertIn("[tool Read]", lines[1])
+
+    def test_call_ai_reads_result_line_from_stream(self):
+        stream = "\n".join([
+            json.dumps({"type": "system", "subtype": "init", "session_id": "s-1"}),
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "working"}]}}),
+            json.dumps({"type": "result", "result": "FINAL", "session_id": "s-1", "is_error": False}),
+        ])
+        def fake(cmd, text_in, env, timeout, on_line=None):
+            for line in stream.splitlines():
+                if on_line:
+                    on_line(line + "\n")
+            return 0, stream + "\n", "", False
+        with unittest.mock.patch.object(crew, "run_proc", fake):
+            text, sid = crew.call_ai("acc", {"cli": "claude"}, "p", 60, {}, None, label="Thinker")
+        self.assertEqual(text, "FINAL")
+        self.assertEqual(sid, "s-1")
+        self.assertIn("Thinker (acc): working", (self.dir / ".crew" / "live.txt").read_text())
+
+    def test_call_ai_without_result_line_fails(self):
+        def fake(cmd, text_in, env, timeout, on_line=None):
+            return 1, json.dumps({"type": "assistant"}) + "\n", "boom", False
+        with unittest.mock.patch.object(crew, "run_proc", fake):
+            with self.assertRaises(RuntimeError):
+                crew.call_ai("acc", {"cli": "claude"}, "p", 60, {}, None)

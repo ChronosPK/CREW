@@ -267,6 +267,11 @@ def run_proc(cmd, text_in, env, timeout, on_line=None):
         PROCS.discard(p.pid)
     for r in readers:
         r.join(timeout=30)
+    for stream in (p.stdin, p.stdout, p.stderr):
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
     return (-9 if timed_out else p.returncode), "".join(out_lines), "".join(err_lines), timed_out
 
 
