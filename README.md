@@ -52,7 +52,7 @@ context_chars: 12000
 
 - Each `## Name` is one agent. Add, remove or rewrite agents freely.
 - `uses:` lists the accounts the agent may use, in order of preference.
-- `tools:` (optional, Claude accounts) limits the tools the agent gets. Default: Bash, Read, Edit, Write, Glob, Grep, Agent, Task.
+- `tools:` (optional, agent accounts) limits the tools the agent gets. Default: Bash, Read, Edit, Write, Glob, Grep, Agent, Task.
 - `decides:` (optional, `yes`) marks an agent whose sign-off can stop the run. If any agent has
   `decides: yes`, the run stops only when all of those agents say done; otherwise when every agent does.
 - `session: fresh` (optional) starts the agent clean on every turn.
@@ -68,7 +68,7 @@ context_chars: 12000
 | `turn_minutes` | 20 | Time limit per turn. Raise it for long jobs such as training. |
 | `effort` | default | `low`, `medium` or `high`. Lower uses fewer tokens. |
 | `context_chars` | 12000 | Size of the progress, board and notes sent each turn. Lower it to save tokens. |
-| `web` | no | `yes` allows network access from Codex commands, and lets Claude agents use web search and web fetch, but only if the agent's `tools:` line lists `WebSearch` or `WebFetch`. |
+| `web` | no | `yes` allows network access from Codex commands, and lets agent accounts use web search and web fetch, but only if the agent's `tools:` line lists `WebSearch` or `WebFetch`. |
 | `codex_sandbox` | normal | `full` for CUDA or system tools that the Codex sandbox blocks. |
 
 ## Accounts and models
@@ -76,7 +76,7 @@ context_chars: 12000
 `claude` and `codex` are your normal logins. Add more with:
 
 ```bash
-python3 crew.py login claude NAME     # another Claude account
+python3 crew.py login claude NAME     # another agent account
 python3 crew.py login codex NAME      # another ChatGPT/Codex account
 ```
 
@@ -86,7 +86,7 @@ Local models:
 # Model served on this machine (Ollama, vLLM). Runs through Codex.
 python3 crew.py local NAME http://localhost:11434/v1 MODEL
 
-# Model behind a server that needs a token. Runs through Claude Code.
+# Model behind a server that needs a token. Runs through the agent CLI.
 export CREW_TOKEN=...                 # set in your shell, never in a file
 python3 crew.py localclaude NAME http://server:11434 MODEL --token-env CREW_TOKEN
 ```
@@ -133,7 +133,7 @@ Everything is in the project folder, under `.crew/`:
 
 | File | Contents |
 |---|---|
-| `live.txt` | What the agents are doing right now, for Claude and Codex accounts: each message and command, as it happens. Watch it with `tail -f .crew/live.txt`. |
+| `live.txt` | What the agents are doing right now, for agent and Codex accounts: each message and command, as it happens. Watch it with `tail -f .crew/live.txt`. |
 | `chat.md` | The conversation as a chat log: time, agent, account and model, and what was said. Includes your `say` messages. |
 | `board.md` | The same summaries as `chat.md`, grouped by round. Used by the agents. |
 | `progress.md` | The current project summary: done, in progress, open problems, decisions. |
@@ -169,7 +169,7 @@ Keep `.crew/` and `team.md` out of git. The included `.gitignore` already does t
 | `status` | Show progress and accounts. |
 | `login claude\|codex NAME` | Add a login. |
 | `local NAME URL MODEL` | Add a model served on this machine. |
-| `localclaude NAME URL MODEL [--token-env VAR]` | Add a model through Claude Code. |
+| `localclaude NAME URL MODEL [--token-env VAR]` | Add a model through the agent CLI. |
 | `model NAME MODEL` | Change an account's model. |
 | `check` | Test every account. |
 | `clean` | Delete full call transcripts. |

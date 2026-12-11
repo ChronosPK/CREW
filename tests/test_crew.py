@@ -307,7 +307,7 @@ if __name__ == "__main__":
     unittest.main()
 
 class StreamingTest(CrewCase):
-    """Claude output is streamed line by line: the live log and the final result line."""
+    """agent output is streamed line by line: the live log and the final result line."""
 
     def test_run_proc_streams_lines_to_callback(self):
         seen = []
@@ -365,7 +365,7 @@ class StreamingTest(CrewCase):
 
 
 class CodexStreamTest(CrewCase):
-    """Codex's JSON events go to the same live log as Claude's."""
+    """Codex's JSON events go to the same live log as the agent's."""
 
     def test_live_entries_for_codex_events(self):
         cmd = json.dumps({"type": "item.started", "item": {"type": "command_execution", "command": "ls -la"}})

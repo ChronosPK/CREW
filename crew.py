@@ -12,10 +12,10 @@ or whenever you edit its "uses:" line, and carry on exactly where it was.
   python3 crew.py run               start, or continue where it stopped
   python3 crew.py say "message"     tell the team something while it runs
   python3 crew.py status            what's happening
-  python3 crew.py login claude NAME     add another Claude account
+  python3 crew.py login claude NAME     add another agent account
   python3 crew.py login codex NAME      add another ChatGPT/Codex account
   python3 crew.py local NAME URL MODEL  add a local model (vLLM/Ollama, via Codex)
-  python3 crew.py localclaude NAME URL MODEL [--token-env VAR]  add a model via Claude Code
+  python3 crew.py localclaude NAME URL MODEL [--token-env VAR]  add a model via the agent CLI
                                         (the token is read from $VAR, never stored)
   python3 crew.py model NAME MODEL  change the model of an account
   python3 crew.py clean             delete full call transcripts (.crew/calls)
@@ -318,7 +318,7 @@ COMPAT = {}   # cli -> True after it rejected an optional flag
 
 
 def live_entries(line, cli):
-    """Yield (kind, text) for one line of a Claude or Codex JSON stream. Other lines give nothing."""
+    """Yield (kind, text) for one line of a agent or Codex JSON stream. Other lines give nothing."""
     try:
         o = json.loads(line)
     except ValueError:
@@ -834,7 +834,7 @@ def cmd_local(name, url, model):
 
 
 def cmd_localclaude(name, url, model, token_env=None):
-    """Add a local model that Claude Code talks to (Anthropic-compatible endpoint, e.g. a shared relay).
+    """Add a local model that the agent CLI talks to (Anthropic-compatible endpoint, e.g. a shared relay).
     The token is never stored: it is read from the environment variable named by token_env at run time."""
     d = HOME / "accounts" / name
     d.mkdir(parents=True, exist_ok=True)
@@ -843,7 +843,7 @@ def cmd_localclaude(name, url, model, token_env=None):
     if token_env:
         acct["token_env"] = token_env
     save_accounts({name: acct})
-    msg = "Saved Claude-local model '%s'." % name
+    msg = "Saved agent-local model '%s'." % name
     if token_env:
         msg += " Export %s in your shell before running crew." % token_env
     print(msg + " Add it to an agent's 'uses:' line in team.md.")
